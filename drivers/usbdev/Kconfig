@@ -1593,6 +1593,24 @@ menuconfig NET_CDCNCM
 
 if NET_CDCNCM
 
+config CDCNCM_NRDREQS
+	int "Number of bulk OUT (RX) requests"
+	default 1
+	range 1 16
+	---help---
+		Number of USB bulk OUT requests that can be in flight.  Values
+		greater than one keep the receive endpoint armed while completed
+		NTBs are processed.  Each request uses a 16 KiB buffer.
+
+config CDCNCM_NWRREQS
+	int "Number of bulk IN (TX) requests"
+	default 1
+	range 1 16
+	---help---
+		Number of USB bulk IN requests that can be in flight.  Values
+		greater than one allow the next NTB to be assembled while previous
+		transfers are pending.  Each request uses a 16 KiB buffer.
+
 config NET_CDCMBIM
 	bool "CDC-MBIM Ethernet-over-USB"
 	default n

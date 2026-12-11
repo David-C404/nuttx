@@ -40,7 +40,10 @@
 
 #include <nuttx/kmalloc.h>
 #include <nuttx/poll.h>
+#include <nuttx/semaphore.h>
 #include <nuttx/net/netdev_lowerhalf.h>
+#include <nuttx/queue.h>
+#include <nuttx/spinlock.h>
 #include <nuttx/usb/usbdev.h>
 #include <nuttx/usb/cdc.h>
 #include <nuttx/usb/cdcncm.h>
@@ -82,6 +85,16 @@
 #define NTB_DEFAULT_IN_SIZE           16384
 #define NTB_OUT_SIZE                  16384
 #define TX_MAX_NUM_DPE                32
+
+/* Preserve the single-request paths when the Kconfig symbols are absent. */
+
+#ifndef CONFIG_CDCNCM_NRDREQS
+#  define CONFIG_CDCNCM_NRDREQS 1
+#endif
+
+#ifndef CONFIG_CDCNCM_NWRREQS
+#  define CONFIG_CDCNCM_NWRREQS 1
+#endif
 
 /* NCM Transfer Block Parameter Structure */
 
@@ -292,6 +305,26 @@ begin_packed_struct struct usb_cdc_ncm_ntb_parameters_s
   uint16_t ntboutmaxdatagrams;
 } end_packed_struct;
 
+#if CONFIG_CDCNCM_NRDREQS > 1
+/* Bulk OUT (RX) request pool container. */
+
+struct cdcncm_rdreq_s
+{
+  FAR struct cdcncm_rdreq_s *flink;  /* Implements a singly linked list */
+  FAR struct usbdev_req_s    *req;   /* The contained request */
+};
+#endif
+
+#if CONFIG_CDCNCM_NWRREQS > 1
+/* Bulk IN (TX) request pool container. */
+
+struct cdcncm_wrreq_s
+{
+  FAR struct cdcncm_wrreq_s *flink;  /* Implements a singly linked list */
+  FAR struct usbdev_req_s    *req;   /* The contained request */
+};
+#endif
+
 /* The cdcncm_driver_s encapsulates all state information for a single
  * hardware interface
  */
@@ -309,12 +342,36 @@ struct cdcncm_driver_s
   FAR struct usbdev_ep_s     *epbulkout;   /* Bulk OUT endpoint */
   uint8_t                     config;      /* Selected configuration number */
 
+#if CONFIG_CDCNCM_NRDREQS == 1
   FAR struct usbdev_req_s    *rdreq;       /* Single read request */
   bool                        rxpending;   /* Packet available in rdreq */
+#else
+  struct sq_queue_s           rdreq_idle;  /* Idle bulk OUT (RX) containers */
+  struct sq_queue_s           rdreq_done;  /* Completed NTBs awaiting parse */
+  struct cdcncm_rdreq_s       rdreq_pool[CONFIG_CDCNCM_NRDREQS];
+#endif
 
+#if CONFIG_CDCNCM_NWRREQS == 1
   FAR struct usbdev_req_s    *wrreq;       /* Single write request */
   sem_t                       wrreq_idle;  /* Is the wrreq available? */
+#else
+  mutex_t                     txlock;      /* Serializes NTB assembly state */
+  FAR struct usbdev_req_s    *wrreq;       /* TX request currently being
+                                            * filled by transmit_format() */
+  struct sq_queue_s           wrreq_idle;  /* Idle TX request containers */
+  bool                        txdiscard;   /* Reset requested: discard the
+                                            * assembled NTB under txlock */
+  sem_t                       txavail;     /* Counts idle TX request
+                                            * containers */
+  struct cdcncm_wrreq_s       wrreq_pool[CONFIG_CDCNCM_NWRREQS];
+#endif
+
   bool                        txdone;      /* Did a write request complete? */
+
+#if CONFIG_CDCNCM_NRDREQS > 1 || CONFIG_CDCNCM_NWRREQS > 1
+  spinlock_t                  usb_lock;    /* Serializes request pools between
+                                            * interrupt and workqueue */
+#endif
   enum ncm_notify_state_e     notify;      /* State of notify */
   FAR const struct ndp_parser_opts_s
                              *parseropts;  /* Options currently used to parse NTB */
@@ -375,10 +432,15 @@ static int     cdcmbim_poll(FAR struct file *filep, FAR struct pollfd_s *fds,
 
 /* Interrupt handling */
 
-static void cdcncm_receive(FAR struct cdcncm_driver_s *priv);
+static void cdcncm_receive(FAR struct cdcncm_driver_s *priv,
+                           FAR struct usbdev_req_s *req);
 static void cdcncm_txdone(FAR struct cdcncm_driver_s *priv);
 
 static void cdcncm_interrupt_work(FAR void *arg);
+
+#if CONFIG_CDCNCM_NRDREQS > 1
+static int cdcncm_rdreq_submit(FAR struct cdcncm_driver_s *self);
+#endif
 
 /* NuttX callback functions */
 
@@ -912,6 +974,174 @@ static void cdcncm_transmit_format(FAR struct cdcncm_driver_s *self,
  *
  ****************************************************************************/
 
+#if CONFIG_CDCNCM_NWRREQS > 1
+/****************************************************************************
+ * Name: cdcncm_allocwrreq
+ *
+ * Description:
+ *   Allocate a bulk IN (TX) request from the free list.
+ *
+ ****************************************************************************/
+
+static FAR struct cdcncm_wrreq_s *
+cdcncm_allocwrreq(FAR struct cdcncm_driver_s *self)
+{
+  return (FAR struct cdcncm_wrreq_s *)sq_remfirst(&self->wrreq_idle);
+}
+
+/****************************************************************************
+ * Name: cdcncm_releasewrreq
+ *
+ * Description:
+ *   Return a bulk IN (TX) request container to the free list.
+ *
+ ****************************************************************************/
+
+static void cdcncm_releasewrreq(FAR struct cdcncm_driver_s *self,
+                                FAR struct cdcncm_wrreq_s *wrreq)
+{
+  sq_addlast((FAR sq_entry_t *)wrreq, &self->wrreq_idle);
+}
+
+/****************************************************************************
+ * Name: cdcncm_txdiscard
+ *
+ * Description:
+ *   Discard a partially assembled NTB after a reset.  resetconfig() can run
+ *   in interrupt context (EP0 SETUP), so it only sets self->txdiscard; the
+ *   actual release is performed here under txlock, the same lock that
+ *   protects wrreq / dgramcount in cdcncm_send() and
+ *   cdcncm_transmit_flush().
+ *
+ *   Caller must hold self->txlock.
+ *
+ ****************************************************************************/
+
+static void cdcncm_txdiscard(FAR struct cdcncm_driver_s *self)
+{
+  irqstate_t flags;
+  bool released = false;
+
+  if (!self->txdiscard)
+    {
+      return;
+    }
+
+  self->txdiscard = false;
+
+  flags = spin_lock_irqsave(&self->usb_lock);
+  if (self->wrreq != NULL)
+    {
+      FAR struct cdcncm_wrreq_s *wrreq =
+        (FAR struct cdcncm_wrreq_s *)self->wrreq->priv;
+
+      cdcncm_releasewrreq(self, wrreq);
+      self->wrreq = NULL;
+      self->dgramcount = 0;
+      released = true;
+    }
+
+  spin_unlock_irqrestore(&self->usb_lock, flags);
+
+  if (released)
+    {
+      nxsem_post(&self->txavail);
+    }
+}
+
+/****************************************************************************
+ * Name: cdcncm_transmit_flush
+ *
+ * Description:
+ *   Finalize the assembled NTB and submit it to the bulk IN endpoint.
+ *   Caller must hold self->txlock.
+ *
+ ****************************************************************************/
+
+static void cdcncm_transmit_flush(FAR struct cdcncm_driver_s *self)
+{
+  FAR const struct ndp_parser_opts_s *opts = self->parseropts;
+  FAR struct usbdev_req_s *req;
+  irqstate_t flags;
+  FAR uint8_t *tmp;
+  const int dgramidxlen = 2 * opts->dgramitemlen;
+  const int ndpalign = g_ntbparameters.ndpinalignment;
+  int ncblen;
+  int ndpindex;
+  int totallen;
+  int ret;
+
+  req = self->wrreq;
+  if (req == NULL || self->dgramcount == 0)
+    {
+      return;
+    }
+
+  ncblen   = opts->nthsize;
+  ndpindex = NCM_ALIGN(ncblen, ndpalign);
+
+  /* Fill NCB */
+
+  tmp      = req->buf + 8; /* Offset to block length */
+  totallen = self->dgramaddr - req->buf;
+  cdcncm_put(&tmp, opts->blocklen, totallen);
+
+  /* Fill NDP */
+
+  tmp = req->buf + ndpindex + 4; /* Offset to ndp length */
+  cdcncm_put(&tmp, 2, opts->ndpsize + (self->dgramcount + 1) * dgramidxlen);
+
+  tmp += opts->reserved1 + opts->nextndpindex + opts->reserved2 +
+         self->dgramcount * dgramidxlen;
+  self->dgramcount = 0;
+
+  cdcncm_put(&tmp, opts->dgramitemlen, 0);
+  cdcncm_put(&tmp, opts->dgramitemlen, 0);
+
+  req->len = totallen;
+
+  /* Detach the committed request.  It is submitted below; a replacement is
+   * acquired on the next send once cdcncm_wrcomplete() returns this one to
+   * the free list and posts txavail.
+   */
+
+  flags = spin_lock_irqsave(&self->usb_lock);
+  self->wrreq = NULL;
+  spin_unlock_irqrestore(&self->usb_lock, flags);
+
+  /* Submit the completed NTB. */
+
+  ret = EP_SUBMIT(self->epbulkin, req);
+  if (ret < 0)
+    {
+      uerr("EP_SUBMIT failed: %d\n", ret);
+
+      flags = spin_lock_irqsave(&self->usb_lock);
+      cdcncm_releasewrreq(self, (FAR struct cdcncm_wrreq_s *)req->priv);
+      spin_unlock_irqrestore(&self->usb_lock, flags);
+
+      nxsem_post(&self->txavail);
+    }
+}
+
+/****************************************************************************
+ * Name: cdcncm_transmit_work
+ *
+ * Description:
+ *   Work queue entry that flushes the assembled NTB under txlock.
+ *
+ ****************************************************************************/
+
+static void cdcncm_transmit_work(FAR void *arg)
+{
+  FAR struct cdcncm_driver_s *self = arg;
+
+  nxmutex_lock(&self->txlock);
+  cdcncm_txdiscard(self);
+  cdcncm_transmit_flush(self);
+  nxmutex_unlock(&self->txlock);
+}
+#else
 static void cdcncm_transmit_work(FAR void *arg)
 {
   FAR struct cdcncm_driver_s *self = arg;
@@ -981,6 +1211,78 @@ static void cdcncm_transmit_work(FAR void *arg)
 
   netdev_unlock(&self->dev.netdev);
 }
+#endif
+
+#if CONFIG_CDCNCM_NRDREQS > 1
+/****************************************************************************
+ * Name: cdcncm_allocrdreq
+ *
+ * Description:
+ *   Remove one bulk OUT (RX) container from the idle pool.
+ *
+ ****************************************************************************/
+
+static FAR struct cdcncm_rdreq_s *
+cdcncm_allocrdreq(FAR struct cdcncm_driver_s *self)
+{
+  return (FAR struct cdcncm_rdreq_s *)sq_remfirst(&self->rdreq_idle);
+}
+
+/****************************************************************************
+ * Name: cdcncm_releaserdreq
+ *
+ * Description:
+ *   Return one bulk OUT (RX) container to the idle pool.
+ *
+ ****************************************************************************/
+
+static void cdcncm_releaserdreq(FAR struct cdcncm_driver_s *self,
+                                FAR struct cdcncm_rdreq_s *rdreq)
+{
+  sq_addlast((FAR sq_entry_t *)rdreq, &self->rdreq_idle);
+}
+
+/****************************************************************************
+ * Name: cdcncm_rdreq_submit
+ *
+ * Description:
+ *   Submit one idle bulk OUT (RX) request to the endpoint.
+ *
+ ****************************************************************************/
+
+static int cdcncm_rdreq_submit(FAR struct cdcncm_driver_s *self)
+{
+  FAR struct cdcncm_rdreq_s *rdreq;
+  irqstate_t flags;
+  int ret;
+
+  flags = spin_lock_irqsave(&self->usb_lock);
+  rdreq = cdcncm_allocrdreq(self);
+  spin_unlock_irqrestore(&self->usb_lock, flags);
+
+  if (rdreq == NULL)
+    {
+      return OK;
+    }
+
+  rdreq->req->len = NTB_OUT_SIZE;
+  rdreq->req->xfrd = 0;
+  rdreq->req->result = 0;
+
+  ret = EP_SUBMIT(self->epbulkout, rdreq->req);
+  if (ret != OK)
+    {
+      uerr("RX EP_SUBMIT failed: %d\n", ret);
+
+      flags = spin_lock_irqsave(&self->usb_lock);
+      cdcncm_releaserdreq(self, rdreq);
+      spin_unlock_irqrestore(&self->usb_lock, flags);
+      return ret;
+    }
+
+  return OK;
+}
+#endif
 
 /****************************************************************************
  * Name: cdcncm_packet_handler
@@ -1037,10 +1339,11 @@ static int cdcncm_packet_handler(FAR struct cdcncm_driver_s *self,
  *
  ****************************************************************************/
 
-static void cdcncm_receive(FAR struct cdcncm_driver_s *self)
+static void cdcncm_receive(FAR struct cdcncm_driver_s *self,
+                           FAR struct usbdev_req_s *req)
 {
   FAR const struct ndp_parser_opts_s *opts = self->parseropts;
-  FAR uint8_t *tmp = self->rdreq->buf;
+  FAR uint8_t *tmp = req->buf;
   uint32_t ntbmax = g_ntbparameters.ntboutmaxsize;
   uint32_t blocklen;
   uint32_t ndpcount;
@@ -1048,9 +1351,9 @@ static void cdcncm_receive(FAR struct cdcncm_driver_s *self)
   uint32_t ndplen;
   int dgramcounter;
 
-  if (self->rdreq->xfrd < opts->nthsize)
+  if (req->xfrd < opts->nthsize)
     {
-      uerr("Short NTB header: %zu\n", self->rdreq->xfrd);
+      uerr("Short NTB header: %zu\n", req->xfrd);
       return;
     }
 
@@ -1058,7 +1361,7 @@ static void cdcncm_receive(FAR struct cdcncm_driver_s *self)
 
   if (GETUINT32(tmp) != opts->nthsign)
     {
-      uerr("Wrong NTH SIGN, skblen %zu\n", self->rdreq->xfrd);
+      uerr("Wrong NTH SIGN, skblen %zu\n", req->xfrd);
       return;
     }
 
@@ -1079,10 +1382,10 @@ static void cdcncm_receive(FAR struct cdcncm_driver_s *self)
   /* Get block len */
 
   if (blocklen < opts->nthsize || blocklen > ntbmax ||
-      blocklen > self->rdreq->xfrd)
+      blocklen > req->xfrd)
     {
       uerr("Bad NTB length: %" PRIu32 " / %zu\n",
-           blocklen, self->rdreq->xfrd);
+           blocklen, req->xfrd);
       return;
     }
 
@@ -1102,7 +1405,7 @@ static void cdcncm_receive(FAR struct cdcncm_driver_s *self)
           return;
         }
 
-      tmp = self->rdreq->buf + ndpindex;
+      tmp = req->buf + ndpindex;
 
       if (GETUINT32(tmp) != self->ndpsign)
         {
@@ -1154,7 +1457,7 @@ static void cdcncm_receive(FAR struct cdcncm_driver_s *self)
 
           /* Copy the data from the hardware to self->rx_queue. */
 
-          cdcncm_packet_handler(self, self->rdreq->buf + index, dglen);
+          cdcncm_packet_handler(self, req->buf + index, dglen);
 
           ndplen -= 2 * (opts->dgramitemlen);
         }
@@ -1206,11 +1509,12 @@ static void cdcncm_interrupt_work(FAR void *arg)
   FAR struct cdcncm_driver_s *self = (FAR struct cdcncm_driver_s *)arg;
   irqstate_t flags;
 
+#if CONFIG_CDCNCM_NRDREQS == 1
   /* Check if we received an incoming packet, if so, call cdcncm_receive() */
 
   if (self->rxpending)
     {
-      cdcncm_receive(self);
+      cdcncm_receive(self, self->rdreq);
       netdev_lower_rxready(&self->dev);
 
       flags = enter_critical_section();
@@ -1218,6 +1522,76 @@ static void cdcncm_interrupt_work(FAR void *arg)
       EP_SUBMIT(self->epbulkout, self->rdreq);
       leave_critical_section(flags);
     }
+#else
+  /* Drain completed bulk OUT NTBs, parse each one, release it back to the
+   * idle pool, and re-arm one request to keep the endpoint continuously
+   * armed.  The drain is bounded to CONFIG_CDCNCM_NRDREQS items per worker
+   * invocation so a sustained RX flood cannot starve the other jobs queued
+   * on ETHWORK; any remainder is handled by re-queuing this work item.
+   */
+
+  {
+    FAR struct cdcncm_rdreq_s *rdreq;
+    bool rx_ready = false;
+    unsigned int processed = 0;
+    bool more;
+
+    do
+      {
+        flags = spin_lock_irqsave(&self->usb_lock);
+        rdreq = (FAR struct cdcncm_rdreq_s *)sq_remfirst(&self->rdreq_done);
+        spin_unlock_irqrestore(&self->usb_lock, flags);
+
+        if (rdreq == NULL)
+          {
+            break;
+          }
+
+        if (rdreq->req->result == 0)
+          {
+            cdcncm_receive(self, rdreq->req);
+            rx_ready = true;
+          }
+
+        flags = spin_lock_irqsave(&self->usb_lock);
+        cdcncm_releaserdreq(self, rdreq);
+        spin_unlock_irqrestore(&self->usb_lock, flags);
+
+        if (cdcncm_rdreq_submit(self) != OK)
+          {
+            uerr("RX re-arm submit failed\n");
+          }
+
+        processed++;
+
+        flags = spin_lock_irqsave(&self->usb_lock);
+        more = (processed < CONFIG_CDCNCM_NRDREQS) &&
+               !sq_empty(&self->rdreq_done);
+        spin_unlock_irqrestore(&self->usb_lock, flags);
+      }
+    while (more);
+
+    if (rx_ready)
+      {
+        netdev_lower_rxready(&self->dev);
+      }
+
+    /* Re-queue this work item if completed NTBs are still pending after the
+     * bounded batch.  Yielding here also gives the upper-half RX poll work
+     * queued above a chance to drain rx_queue and release RX quota before
+     * the next batch.
+     */
+
+    flags = spin_lock_irqsave(&self->usb_lock);
+    more = !sq_empty(&self->rdreq_done);
+    spin_unlock_irqrestore(&self->usb_lock, flags);
+
+    if (more)
+      {
+        work_queue(ETHWORK, &self->irqwork, cdcncm_interrupt_work, self, 0);
+      }
+  }
+#endif
 
   /* Check if a packet transmission just completed.  If so, call
    * cdcncm_txdone. This may disable further Tx interrupts if there
@@ -1341,6 +1715,61 @@ static int cdcncm_send(FAR struct netdev_lowerhalf_s *dev, FAR netpkt_t *pkt)
 
   self = container_of(dev, struct cdcncm_driver_s, dev);
 
+#if CONFIG_CDCNCM_NWRREQS > 1
+  nxmutex_lock(&self->txlock);
+
+  /* Discard any partial NTB left over from a reset before assembling. */
+
+  cdcncm_txdiscard(self);
+
+  /* Acquire an idle TX request before writing.  txavail counts the requests
+   * currently in the free list.  If the pool is exhausted, wait briefly for
+   * a completion to return one (bounded backpressure); if the host stops
+   * reading bulk IN and the wait times out, release the lock, drop the
+   * packet, and report the error to the upper half.
+   */
+
+  if (self->wrreq == NULL)
+    {
+      if (nxsem_tickwait_uninterruptible(&self->txavail,
+                                         CDCNCM_TXTIMEOUT) != OK)
+        {
+          nxmutex_unlock(&self->txlock);
+          netpkt_free(dev, pkt, NETPKT_TX);
+          return -ETIMEDOUT;
+        }
+
+      /* A successful wait guarantees a free request, so the allocation
+       * cannot fail.  Serialize with the completion path via usb_lock.
+       */
+
+      {
+        irqstate_t flags = spin_lock_irqsave(&self->usb_lock);
+        FAR struct cdcncm_wrreq_s *wrreq = cdcncm_allocwrreq(self);
+
+        DEBUGASSERT(wrreq != NULL);
+        self->wrreq = wrreq->req;
+        spin_unlock_irqrestore(&self->usb_lock, flags);
+      }
+    }
+
+  cdcncm_transmit_format(self, pkt);
+  netpkt_free(dev, pkt, NETPKT_TX);
+
+  if ((self->wrreq->buf + NTB_DEFAULT_IN_SIZE - self->dgramaddr <
+       self->dev.netdev.d_pktsize) || self->dgramcount >= TX_MAX_NUM_DPE)
+    {
+      work_cancel(ETHWORK, &self->delaywork);
+      cdcncm_transmit_flush(self);
+    }
+  else
+    {
+      work_queue(ETHWORK, &self->delaywork, cdcncm_transmit_work, self, 0);
+    }
+
+  nxmutex_unlock(&self->txlock);
+  return OK;
+#else
   /* At the start of a new NTB batch, wait for the previous transfer to
    * finish before reusing wrreq->buf (the USB controller transmits straight
    * out of it).  With TCP write buffers, cdcncm_send() drains many segments
@@ -1376,6 +1805,7 @@ static int cdcncm_send(FAR struct netdev_lowerhalf_s *dev, FAR netpkt_t *pkt)
     }
 
   return OK;
+#endif
 }
 
 /****************************************************************************
@@ -1551,20 +1981,62 @@ static void cdcncm_rdcomplete(FAR struct usbdev_ep_s *ep,
     {
       case 0:  /* Normal completion */
         {
+#if CONFIG_CDCNCM_NRDREQS == 1
           DEBUGASSERT(!self->rxpending);
           self->rxpending = true;
           work_queue(ETHWORK, &self->irqwork,
                      cdcncm_interrupt_work, self, 0);
+#else
+          {
+            irqstate_t flags = spin_lock_irqsave(&self->usb_lock);
+
+            sq_addlast((FAR sq_entry_t *)req->priv, &self->rdreq_done);
+            spin_unlock_irqrestore(&self->usb_lock, flags);
+
+            work_queue(ETHWORK, &self->irqwork,
+                       cdcncm_interrupt_work, self, 0);
+          }
+#endif
         }
         break;
 
       case -ESHUTDOWN:  /* Disconnection */
+#if CONFIG_CDCNCM_NRDREQS > 1
+        {
+          irqstate_t flags = spin_lock_irqsave(&self->usb_lock);
+
+          /* The endpoint was disabled.  Return the request container to the
+           * idle pool so a later SET_CONFIGURATION can reuse it.  There is
+           * no re-arm: the endpoint is gone.
+           */
+
+          cdcncm_releaserdreq(self, (FAR struct cdcncm_rdreq_s *)req->priv);
+          spin_unlock_irqrestore(&self->usb_lock, flags);
+        }
+#endif
         break;
 
       default: /* Some other error occurred */
         {
           uerr("req->result: %hd\n", req->result);
+
+#if CONFIG_CDCNCM_NRDREQS == 1
           EP_SUBMIT(self->epbulkout, self->rdreq);
+#else
+          /* Queue the errored buffer for the worker as well; the worker
+           * releases it and re-arms 1:1 like the normal path.
+           */
+
+          {
+            irqstate_t flags = spin_lock_irqsave(&self->usb_lock);
+
+            sq_addlast((FAR sq_entry_t *)req->priv, &self->rdreq_done);
+            spin_unlock_irqrestore(&self->usb_lock, flags);
+
+            work_queue(ETHWORK, &self->irqwork,
+                       cdcncm_interrupt_work, self, 0);
+          }
+#endif
         }
         break;
     }
@@ -1584,11 +2056,14 @@ static void cdcncm_wrcomplete(FAR struct usbdev_ep_s *ep,
 {
   FAR struct cdcncm_driver_s *self = (FAR struct cdcncm_driver_s *)ep->priv;
   irqstate_t flags;
+#if CONFIG_CDCNCM_NWRREQS == 1
   int rc;
+#endif
 
   uinfo("buf: %p, flags 0x%hhx, len %zu, xfrd %zu, result %hd\n",
         req->buf, req->flags, req->len, req->xfrd, req->result);
 
+#if CONFIG_CDCNCM_NWRREQS == 1
   /* The single USB device write request is available for upcoming
    * transmissions again.
    */
@@ -1602,6 +2077,30 @@ static void cdcncm_wrcomplete(FAR struct usbdev_ep_s *ep,
     {
       nerr("nxsem_post failed! rc: %d\n", rc);
     }
+#else
+  /* Return the completed request container to the free list and signal that
+   * one more TX request is now available.
+   */
+
+  {
+    FAR struct cdcncm_wrreq_s *wrreq =
+      (FAR struct cdcncm_wrreq_s *)req->priv;
+
+    flags = spin_lock_irqsave(&self->usb_lock);
+
+    if (wrreq != NULL)
+      {
+        cdcncm_releasewrreq(self, wrreq);
+      }
+
+    spin_unlock_irqrestore(&self->usb_lock, flags);
+
+    if (wrreq != NULL)
+      {
+        nxsem_post(&self->txavail);
+      }
+  }
+#endif
 
   /* Inform the network layer that an Ethernet frame was transmitted. */
 
@@ -1639,6 +2138,47 @@ static void cdcncm_resetconfig(FAR struct cdcncm_driver_s *self)
       EP_DISABLE(self->epbulkin);
       EP_DISABLE(self->epbulkout);
       self->notify = NCM_NOTIFY_SPEED;
+
+#if CONFIG_CDCNCM_NRDREQS > 1
+      /* EP_DISABLE() completed any in-flight requests with -ESHUTDOWN, which
+       * returns them to the idle pool.  Also return any completed NTBs that
+       * the work queue had not yet drained, so a later SET_CONFIGURATION can
+       * re-arm the full pool.
+       */
+
+      {
+        FAR struct cdcncm_rdreq_s *rdreq;
+        irqstate_t flags;
+
+        while (1)
+          {
+            flags = spin_lock_irqsave(&self->usb_lock);
+            rdreq = (FAR struct cdcncm_rdreq_s *)
+                    sq_remfirst(&self->rdreq_done);
+            spin_unlock_irqrestore(&self->usb_lock, flags);
+
+            if (rdreq == NULL)
+              {
+                break;
+              }
+
+            flags = spin_lock_irqsave(&self->usb_lock);
+            cdcncm_releaserdreq(self, rdreq);
+            spin_unlock_irqrestore(&self->usb_lock, flags);
+          }
+      }
+#endif
+
+#if CONFIG_CDCNCM_NWRREQS > 1
+      /* Mark the assembled NTB for discard.  This function can run in
+       * interrupt context (EP0 SETUP), so it must not take txlock or touch
+       * self->wrreq here; cdcncm_send() / cdcncm_transmit_work() perform the
+       * actual release under txlock, the same lock that protects wrreq and
+       * dgramcount.
+       */
+
+      self->txdiscard = true;
+#endif
     }
 
   self->parseropts = &g_ndp16_opts;
@@ -1710,15 +2250,35 @@ static int cdcncm_setconfig(FAR struct cdcncm_driver_s *self, uint8_t config)
 
   /* Queue read requests in the bulk OUT endpoint */
 
+#if CONFIG_CDCNCM_NRDREQS == 1
   DEBUGASSERT(!self->rxpending);
 
-  self->rdreq->callback = cdcncm_rdcomplete,
+  self->rdreq->callback = cdcncm_rdcomplete;
   ret = EP_SUBMIT(self->epbulkout, self->rdreq);
   if (ret != OK)
     {
       uerr("EP_SUBMIT failed. ret %d\n", ret);
       goto error;
     }
+#else
+  {
+    int i;
+
+    /* Arm every rdreq in the pool so the endpoint stays continuously
+     * armed.
+     */
+
+    for (i = 0; i < CONFIG_CDCNCM_NRDREQS; i++)
+      {
+        ret = cdcncm_rdreq_submit(self);
+        if (ret != OK)
+          {
+            uerr("RX EP_SUBMIT failed. ret %d\n", ret);
+            goto error;
+          }
+      }
+  }
+#endif
 
   /* We are successfully configured */
 
@@ -2631,9 +3191,10 @@ static int cdcncm_bind(FAR struct usbdevclass_driver_s *driver,
 
   self->notifyreq->callback = cdcncm_intcomplete;
 
-  /* Pre-allocate read requests. The buffer size is NTB_DEFAULT_IN_SIZE. */
+#if CONFIG_CDCNCM_NRDREQS == 1
+  /* Pre-allocate the bulk OUT (RX) request. */
 
-  self->rdreq = usbdev_allocreq(self->epbulkout, NTB_DEFAULT_IN_SIZE);
+  self->rdreq = usbdev_allocreq(self->epbulkout, NTB_OUT_SIZE);
   if (self->rdreq == NULL)
     {
       uerr("Out of memory\n");
@@ -2642,10 +3203,38 @@ static int cdcncm_bind(FAR struct usbdevclass_driver_s *driver,
     }
 
   self->rdreq->callback = cdcncm_rdcomplete;
+#else
+  /* Pre-allocate the bulk OUT (RX) request pool. */
 
-  /* Pre-allocate a single write request. Buffer size is NTB_OUT_SIZE */
+  {
+    int i;
 
-  self->wrreq = usbdev_allocreq(self->epbulkin, NTB_OUT_SIZE);
+    sq_init(&self->rdreq_idle);
+    sq_init(&self->rdreq_done);
+
+    for (i = 0; i < CONFIG_CDCNCM_NRDREQS; i++)
+      {
+        FAR struct cdcncm_rdreq_s *rdreq = &self->rdreq_pool[i];
+
+        rdreq->req = usbdev_allocreq(self->epbulkout, NTB_OUT_SIZE);
+        if (rdreq->req == NULL)
+          {
+            uerr("Out of memory\n");
+            ret = -ENOMEM;
+            goto error;
+          }
+
+        rdreq->req->priv     = rdreq;
+        rdreq->req->callback = cdcncm_rdcomplete;
+        sq_addlast((FAR sq_entry_t *)rdreq, &self->rdreq_idle);
+      }
+  }
+#endif
+
+#if CONFIG_CDCNCM_NWRREQS == 1
+  /* Pre-allocate the bulk IN (TX) request. */
+
+  self->wrreq = usbdev_allocreq(self->epbulkin, NTB_DEFAULT_IN_SIZE);
   if (self->wrreq == NULL)
     {
       uerr("Out of memory\n");
@@ -2658,6 +3247,43 @@ static int cdcncm_bind(FAR struct usbdevclass_driver_s *driver,
   /* The single write request just allocated is available now. */
 
   nxsem_init(&self->wrreq_idle, 0, 1);
+#else
+  /* Pre-allocate the bulk IN (TX) request pool. */
+
+  {
+    int i;
+
+    sq_init(&self->wrreq_idle);
+
+    ret = nxsem_init(&self->txavail, 0, CONFIG_CDCNCM_NWRREQS);
+    if (ret != OK)
+      {
+        uerr("nxsem_init failed. ret: %d\n", ret);
+        goto error;
+      }
+
+    for (i = 0; i < CONFIG_CDCNCM_NWRREQS; i++)
+      {
+        FAR struct cdcncm_wrreq_s *wrreq = &self->wrreq_pool[i];
+
+        wrreq->req = usbdev_allocreq(self->epbulkin, NTB_DEFAULT_IN_SIZE);
+        if (wrreq->req == NULL)
+          {
+            uerr("Out of memory\n");
+            ret = -ENOMEM;
+            goto error;
+          }
+
+        wrreq->req->priv     = wrreq;
+        wrreq->req->callback = cdcncm_wrcomplete;
+        sq_addlast((FAR sq_entry_t *)wrreq, &self->wrreq_idle);
+      }
+
+    /* A request is acquired on the first send; none is held here yet. */
+
+    self->wrreq = NULL;
+  }
+#endif
 
   self->txdone    = false;
 
@@ -2727,6 +3353,7 @@ static void cdcncm_unbind(FAR struct usbdevclass_driver_s *driver,
       self->ctrlreq = NULL;
     }
 
+#if CONFIG_CDCNCM_NRDREQS == 1
   /* Free pre-allocated read requests (which should all have
    * been returned to the free list at this time -- we don't check)
    */
@@ -2736,6 +3363,25 @@ static void cdcncm_unbind(FAR struct usbdevclass_driver_s *driver,
       usbdev_freereq(self->epbulkout, self->rdreq);
       self->rdreq = NULL;
     }
+#else
+  /* Free the pre-allocated bulk OUT (RX) request pool. */
+
+  {
+    int i;
+
+    for (i = 0; i < CONFIG_CDCNCM_NRDREQS; i++)
+      {
+        if (self->rdreq_pool[i].req != NULL)
+          {
+            usbdev_freereq(self->epbulkout, self->rdreq_pool[i].req);
+            self->rdreq_pool[i].req = NULL;
+          }
+      }
+
+    sq_init(&self->rdreq_idle);
+    sq_init(&self->rdreq_done);
+  }
+#endif
 
   /* Free the bulk OUT endpoint */
 
@@ -2745,6 +3391,7 @@ static void cdcncm_unbind(FAR struct usbdevclass_driver_s *driver,
       self->epbulkout = NULL;
     }
 
+#if CONFIG_CDCNCM_NWRREQS == 1
   /* Free write requests that are not in use (which should be all
    * of them)
    */
@@ -2754,6 +3401,29 @@ static void cdcncm_unbind(FAR struct usbdevclass_driver_s *driver,
       usbdev_freereq(self->epbulkin, self->wrreq);
       self->wrreq = NULL;
     }
+#else
+  /* Free the pre-allocated bulk IN (TX) request pool. */
+
+  {
+    int i;
+
+    for (i = 0; i < CONFIG_CDCNCM_NWRREQS; i++)
+      {
+        if (self->wrreq_pool[i].req != NULL)
+          {
+            usbdev_freereq(self->epbulkin, self->wrreq_pool[i].req);
+            self->wrreq_pool[i].req = NULL;
+          }
+      }
+
+    self->wrreq = NULL;
+    sq_init(&self->wrreq_idle);
+
+    /* Destroy the TX-availability signal initialized in cdcncm_bind(). */
+
+    nxsem_destroy(&self->txavail);
+  }
+#endif
 
   /* Free the bulk IN endpoint */
 
@@ -3012,6 +3682,14 @@ static int cdcncm_classobject(int minor,
 
   self->isncm = true;
 
+#if CONFIG_CDCNCM_NWRREQS > 1
+  nxmutex_init(&self->txlock);
+#endif
+
+#if CONFIG_CDCNCM_NRDREQS > 1 || CONFIG_CDCNCM_NWRREQS > 1
+  spin_lock_init(&self->usb_lock);
+#endif
+
   /* Network device initialization */
 
   self->dev.ops = &g_netops;
@@ -3086,6 +3764,14 @@ static int cdcmbim_classobject(int minor,
 
   ncm = &self->ncmdriver;
   ncm->isncm = false;
+
+#if CONFIG_CDCNCM_NWRREQS > 1
+  nxmutex_init(&ncm->txlock);
+#endif
+
+#if CONFIG_CDCNCM_NRDREQS > 1 || CONFIG_CDCNCM_NWRREQS > 1
+  spin_lock_init(&ncm->usb_lock);
+#endif
 
   /* Network device initialization */
 
@@ -3205,6 +3891,10 @@ void cdcncm_uninitialize(FAR struct usbdevclass_driver_s *classdev)
 
   cdcncm_teardown(self);
 
+#if CONFIG_CDCNCM_NWRREQS > 1
+  nxmutex_destroy(&self->txlock);
+#endif
+
   /* And free the driver structure */
 
   kmm_free(self);
@@ -3237,6 +3927,9 @@ void cdcmbim_uninitialize(FAR struct usbdevclass_driver_s *classdev)
 
   /* And free the driver structure */
 
+#if CONFIG_CDCNCM_NWRREQS > 1
+  nxmutex_destroy(&self->ncmdriver.txlock);
+#endif
   nxmutex_destroy(&self->lock);
   nxsem_destroy(&self->read_sem);
   kmm_free(self);
